@@ -1,0 +1,4 @@
+interface:
+  display_name: "口播视频批量精剪 · Reels"
+  short_description: "按视频内容分别设计原语言竖屏成片，六个独立会话滚动补位并共享渲染资源"
+  default_prompt: "用 $reels-batch-studio 包装这个视频文件夹，请新开六个独立会话滚动并发，交付原语言 9:16 成片。"
