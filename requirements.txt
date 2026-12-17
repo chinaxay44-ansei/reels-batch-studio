@@ -1,0 +1,5 @@
+numpy
+scipy
+Pillow>=9.2
+opencv-python-headless
+soundfile

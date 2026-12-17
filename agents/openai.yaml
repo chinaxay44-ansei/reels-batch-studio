@@ -1,4 +1,4 @@
 interface:
-  display_name: "口播视频批量精剪 · Reels"
-  short_description: "按视频内容分别设计原语言竖屏成片，六个独立会话滚动补位并共享渲染资源"
-  default_prompt: "用 $reels-batch-studio 包装这个视频文件夹，请新开六个独立会话滚动并发，交付原语言 9:16 成片。"
+  display_name: "口播剪辑 · 多会话工作室"
+  short_description: "原生听写与独立分镜，六路滚动制作竖屏口播，共用渲染队列并逐片验收"
+  default_prompt: "用 $reels-batch-studio 只剪当前文件夹接下来的 6 条，开 6 个独立会话，用 GPT-6.3 Astra 高思考，共用依赖和渲染队列，完成后就停。"
