@@ -1,283 +1,258 @@
-"""Dry-run, reserve and roll a fixed local video batch. This script does not open chats."""
-from __future__ import annotations
-import argparse
-from collections import Counter
-import hashlib
-import json
-import os
+"""Durable six-seat coordinator. Only the owner launches sessions; the CLI reserves and verifies work."""
+import argparse, collections, hashlib, json, os, re, secrets, shutil, sqlite3, sys
 from pathlib import Path
-import re
-import shutil
-import sys
-import unicodedata
-import uuid
-from gate import guard
+from contextlib import contextmanager
 
-TOOLS=Path(__file__).resolve().parent
-WORK='.reels-work'
-MEDIA={'.mp4','.mov','.m4v','.mkv','.webm','.avi','.mts'}
-IGNORE={'cache','__pycache__','node_modules','tmp','temp','output','outputs','export','exports','renders','proxy','proxies','成片','导出','已包装','素材库'}
-GENERATED=re.compile(r'(?i)(?:^|[ _.-])(?:reels?(?:[_ -][a-z]{2,5})?|final|preview|render|draft|proxy|cut|成片|包装后)(?:[ _.-](?:v?\d+|final|copy))?$')
-BUSY={'launching','running','delivered'}
-CTA={'he':'שלחו לי PDF בפרטי וקבלו את הקובץ','ar':'ارسل لي PDF على الخاص وخذ الملف'}
-def read(p):
-    return Path(p).read_text(encoding='utf-8-sig')
-def data(p):return json.loads(read(p))
-def save(p,obj):
-    tmp=p.with_name(p.name+'.'+uuid.uuid4().hex+'.tmp')
-    tmp.write_text(json.dumps(obj,ensure_ascii=False,indent=2),encoding='utf-8')
-    os.replace(tmp,p)
-def show(r):
-    # ASCII escapes in redirected JSON keep paths intact across GBK and UTF-8 shells.
-    print(json.dumps(r,ensure_ascii=not sys.stdout.isatty(),indent=2))
-def key(s):
-    return [((0,int(x)) if x.isdecimal() else (1,x.casefold())) for x in re.split(r'(\d+)',str(s))]
-def slug(s):
-    s=unicodedata.normalize('NFC',s).strip(' .')
-    s=re.sub(r'[\s<>:"/\\|?*\x00-\x1f]+','_',s)
-    return s if s else 'reel'
-def hashname(s):return hashlib.sha256(s.encode('utf8')).hexdigest()[:10]
-def signature(p):
-    stat=p.stat()
-    return [stat.st_size,stat.st_mtime_ns]
-def scan(root):
-    files=[]
-    for here,dirs,names in os.walk(root,followlinks=False):
-        dirs[:]=[d for d in dirs if not d.startswith('.') and d.casefold() not in IGNORE
-                 and not (Path(here)/d).is_symlink() and not getattr(Path(here)/d,'is_junction',lambda:False)()]
-        for name in names:
-            path=Path(here)/name
-            if (not name.startswith(('.', '~')) and path.suffix.lower() in MEDIA and not path.is_symlink()
-                    and not GENERATED.search(path.stem) and path.is_file()):
-                files.append(path)
-    return sorted(files,key=lambda p:(key(p.relative_to(root)),str(p)))
-def slots(manifest):
-    work=sum(j['state'] in BUSY for j in manifest['jobs'])
-    return max(0,manifest['parallel']-work)
-def details(batch,manifest):
-    return {'manifest':str(batch),'total':len(manifest['jobs']),'parallel':manifest['parallel'],
-            'slots':slots(manifest),'jobs':[{k:j.get(k) for k in ['id','state','thread','job','source','output']} for j in manifest['jobs']]}
-def reserve(a):
-    root=a.root.resolve(strict=True)
-    if not root.is_dir():raise ValueError('Root must be a directory')
-    if a.limit<=0 or a.parallel<=0:raise ValueError('Use positive limits')
-    if not re.fullmatch('[a-zA-Z]{2,5}',a.lang):raise ValueError('Use a short locale code or auto')
-    a.lang=a.lang.casefold()
-    if a.commit and (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,55}',a.commit)):raise ValueError('Invalid batch ID')
-    shared=root/WORK
-    if a.commit:
-        shared.mkdir(exist_ok=True)
-        if os.name=='nt':
-            import ctypes
-            api=ctypes.windll.kernel32
-            flags=api.GetFileAttributesW(str(shared))
-            if flags!=-1:api.SetFileAttributesW(str(shared),flags|2)
-        with guard(shared/'plan.lock'):return plan(root,shared,a)
-    return plan(root,shared,a)
+HOME = Path(os.getenv("REELS_HOME", r"D:\ReelsBatch\studio")).resolve()
+SKILL = Path(__file__).resolve().parents[1]
+EXT = {".mp4",".mov",".m4v",".mkv",".webm",".avi",".mts",".m2ts",".mpg",".mpeg",".wmv",".ts",".3gp",".mxf"}
+ACTIVE = ("reserved","running","published")
+LIMIT = 6
+def require(condition, message):
+    if not condition: raise ValueError(message)
 
-def plan(root,shared,a):
-    session=shared/(a.commit or 'DRY_RUN')
-    manifest=session/'batch.json'
-    if a.commit and manifest.is_file():
-        prior=data(manifest)
-        return dict(resumed=True,**details(manifest,prior))
-    if a.commit and session.exists():raise ValueError('Incomplete plan folder. Inspect it before creating a new ID.')
-    held=set()
-    for old in shared.glob('*/batch.json'):
-        for j in data(old)['jobs']:
-            if j['state'] not in ('done','released'):
-                held.add(Path(j['source']).resolve())
-    allfiles=scan(root)
-    if a.file:
-        chosen=[(root/p).resolve(strict=True) for p in a.file]
-        if len(set(chosen))!=len(chosen) or not set(chosen).issubset(allfiles):
-            raise ValueError('Named selection must contain distinct original videos inside the root')
-        src=chosen
-    else:src=allfiles
-    names=Counter(slug(p.stem).casefold() for p in allfiles)
-    suffix=re.compile(r'_reels(?:_[a-z]{2,5})?(?:_v?\d+)?$')
-    existing=set()
-    for p in root.iterdir():
-        if p.is_file() and p.suffix.lower() in MEDIA:
-            name=slug(p.stem).casefold()
-            match=suffix.search(name)
-            if match:existing.add(name[:match.start()])
-    lib=a.lib or os.getenv('REELS_SHARED_LIB')
-    if lib:
-        lib=Path(lib).resolve(strict=True)
-        if not lib.is_dir():raise ValueError('A library directory is required')
+def digest(file):
+    with Path(file).open("rb") as f: return hashlib.file_digest(f, "sha256").hexdigest()
+
+def fingerprint(file):
+    s = file.stat()
+    return f"{s.st_size}:{s.st_mtime_ns}:{s.st_ctime_ns}:{s.st_ino}"
+
+def tag(text):
+    return hashlib.sha256(text.encode()).hexdigest()[:18]
+
+def rows(db):
+    return [dict(row) for row in db.execute("SELECT * FROM jobs ORDER BY rowid")]
+
+def active(db, token):
+    r = db.execute("SELECT * FROM jobs WHERE token=?", (token,)).fetchone()
+    require(r and r["state"] in ACTIVE, "inactive, stale or unknown job token")
+    return dict(r)
+
+@contextmanager
+def ledger(file, new=False):
+    require(new or file.is_file(),"batch database not found")
+    db = sqlite3.connect(file, timeout=90)
+    db.row_factory = sqlite3.Row
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if new:
+                db.execute("""CREATE TABLE IF NOT EXISTS jobs (
+                    id TEXT PRIMARY KEY, source TEXT, signature TEXT, src_hash TEXT,
+                    output TEXT, work TEXT, state TEXT, attempts INTEGER DEFAULT 0,
+                    token TEXT UNIQUE, owner TEXT, error TEXT, result TEXT, saved TEXT,
+                    visible REAL, present INTEGER DEFAULT 1)""")
+            yield db
+    finally: db.close()
+
+def files(root, out):
+    skip = {"成片","已完成","node_modules","__pycache__","$recycle.bin","system volume information"}
+    for base, dirs, names in os.walk(root, followlinks=False):
+        base=Path(base)
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d.lower() not in skip
+                         and not (base/d).is_symlink() and not os.path.isjunction(base/d)
+                         and (base/d).resolve() not in (out,HOME))
+        for name in sorted(names,key=lambda x:re.sub(r"\d+",lambda m:m[0].zfill(12),x.casefold())):
+            f=base/name
+            if f.is_symlink() or name.startswith((".","~")) or f.suffix.lower() not in EXT: continue
+            if re.search(r"_Reels(?:_\d+)?$",f.stem,re.I): continue
+            yield f
+
+def name_for(path, used):
+    n=1
+    while True:
+        candidate = path if n==1 else path.with_stem(path.stem+"_"+str(n))
+        if str(candidate).casefold() not in used and not candidate.exists(): return candidate
+        n+=1
+
+def scan(a):
+    root=Path(a.folder).resolve(strict=True)
+    require(root.is_dir(),"input must be a directory")
+    out=Path(a.out).resolve() if a.out else root.parent/"成片"
+    require(out!=root and not root.is_relative_to(HOME/"batches"),"invalid input/output location")
+    base=HOME/"batches"/tag(os.path.normcase(str(root))+"|"+os.path.normcase(str(out)))
+    base.mkdir(exist_ok=True,parents=True)
+    file=base/"jobs.sqlite"
+    with ledger(file,True) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS exclusions (path TEXT PRIMARY KEY)")
+        if a.clear_excludes:
+            db.execute("DELETE FROM exclusions")
+        db.executemany("INSERT OR IGNORE INTO exclusions(path) VALUES(?)",[(str(Path(p).resolve()),) for p in a.exclude])
+        exclude={Path(r[0]) for r in db.execute("SELECT path FROM exclusions")}
+        old=rows(db)
+    cache={(os.path.normcase(j['source']),j['signature']):j['src_hash'] for j in old}
+    seen=[]
+    for f in files(root,out):
+        if f in exclude or exclude.intersection(f.parents): continue
+        sig=fingerprint(f); key=os.path.normcase(str(f))
+        h=cache.get((key,sig)) or digest(f)
+        require(sig==fingerprint(f),f"file changed during scan, rescan: {f}")
+        seen.append((f,sig,h,tag(key+'|'+h)))
+    with ledger(file) as db:
+        old={r['id']:r for r in rows(db)}
+        used={r["output"].casefold() for r in old.values()}
+        db.execute("UPDATE jobs SET present=0")
+        for f,sig,h,id in seen:
+            j=old.get(id)
+            desired=out/f.relative_to(root).parent/(f.stem+"_Reels.mp4")
+            if not j:
+                dst=name_for(desired,used)
+                used.add(str(dst).casefold())
+                db.execute("INSERT INTO jobs (id,source,signature,src_hash,output,work,state) VALUES(?,?,?,?,?,?,'pending')",
+                           (id,str(f),sig,h,str(dst),str(base/id)))
+                continue
+            db.execute("UPDATE jobs SET present=1,signature=? WHERE id=?",(sig,id))
+            if j["state"]=="done":
+                v=Path(j['output'])
+                intact = v.is_file() and (fingerprint(v)==j['saved'] or digest(v)==j['result'])
+                if intact:
+                    db.execute("UPDATE jobs SET saved=? WHERE id=?",(fingerprint(v),id))
+                else:
+                    used.discard(str(v).casefold())
+                    dst=name_for(desired,used); used.add(str(dst).casefold())
+                    db.execute("UPDATE jobs SET state='pending',attempts=0,output=?,result=NULL,saved=NULL WHERE id=?",(str(dst),id))
+            if j['state']=='failed' and a.retry_failed:
+                db.execute("UPDATE jobs SET state='pending',attempts=0 WHERE id=?",(id,))
+        return dict(db=str(file),home=str(HOME),source=str(root),output=str(out),excluded=sorted(map(str,exclude)),**status(db))
+
+def summary(j):
+    return {k:j[k] for k in ("id","source","work","output","state","attempts","token","owner","visible","error")}
+
+def status(db, full=False):
+    rec=[summary(j) for j in rows(db) if j['present'] or j['state'] in ACTIVE]
+    busy=[j for j in rec if j['state'] in ACTIVE]
+    return {"counts":dict(collections.Counter(j['state'] for j in rec)),"active":busy,
+            "free":LIMIT-len(busy),**({"items":rec} if full else {})}
+
+def claim(db,file,limit):
+    # Reserve all vacant slots atomically even if two coordinators resume together.
+    free=max(0,min(limit,status(db)['free']))
+    busy={j["source"].casefold() for j in rows(db) if j["state"] in ACTIVE}
+    jobs=[]
+    for r in db.execute("SELECT * FROM jobs WHERE state='pending' AND present=1 ORDER BY attempts,rowid").fetchall():
+        if len(jobs)>=free: break
+        if r['source'].casefold() in busy: continue
+        token=secrets.token_hex(10); w=Path(r['work']); w.mkdir(exist_ok=True,parents=True)
+        db.execute("UPDATE jobs SET state='reserved',token=?,owner=NULL,attempts=attempts+1 WHERE id=?",(token,r['id']))
+        j=active(db,token)
+        info={**summary(j),'db':str(file),'home':str(HOME),'skill':str(SKILL),'sha256':j['src_hash']}
+        spec=w/'job.json'
+        spec.write_text(json.dumps(info,ensure_ascii=False,indent=2),encoding='utf8')
+        msg=(f"独立单片任务 {token}。仅处理任务单 {spec} 中的一个视频。先用 UTF-8 阅读任务单与 "
+             f"{SKILL / 'references' / 'worker.md'} 并按其完成。你是剪辑执行者，禁止再派发任务、扫描其他视频、创建会话或使用 Computer Use。"
+             "直接看画面、听原声，不用任何外部转写接口或本地识别模型。按内容独立创作，输出原语言大字幕、保留原声、真人出镜至少60%的9:16成片，"
+             "通过共享资源锁渲染和质检，执行 publish，核对后即结束。任务单内的 token 必须与本消息相同，若已失效则停止。")
+        jobs.append({**summary(j),"prompt":msg})
+        busy.add(r['source'].casefold())
+    return dict(jobs=jobs,**status(db))
+
+def check_source(j):
+    path=Path(j['source'])
+    require(path.is_file() and (fingerprint(path)==j['signature'] or digest(path)==j['src_hash']),"source changed, rescan")
+
+def read_json(file):
+    return json.loads(file.read_text(encoding="utf-8-sig"))
+
+def quality(j):
+    w=Path(j['work']); v=w/'final.mp4'
+    audit=read_json(w/'qa'/'audit.json'); review=read_json(w/'review.json')
+    require(review.get("token")==j['token'] and review.get('sha256')==audit.get('sha256'),"review is for another attempt or file")
+    n=review['frames']
+    require(type(n) is int and n>0 and audit["ok"] is True and audit['frames']==n,"frame count or audit mismatch")
+    require(all(review.get(k) is True for k in ("heard","captions","visuals","mix")),"missing listening or review")
+    end=visible=0
+    for a,b in review["visible"]:
+        require(type(a) is type(b) is int and end<=a<b<=n,"invalid/overlapping face intervals")
+        visible+=b-a; end=b
+    require(visible*5>=n*3,"less than 60% visible")
+    require(v.is_file() and digest(v)==audit['sha256'],"audit is stale, rerun after changes")
+    return v,audit['sha256'],visible/n
+
+def publish(file,token):
+    with ledger(file) as db: j=active(db,token)
+    if j['state']=="published":
+        require(digest(j['output'])==j['result'],"published file was modified")
+        return summary(j)
+    check_source(j)
+    v,h,ratio=quality(j); dst=Path(j['output']);dst.parent.mkdir(parents=True,exist_ok=True)
+    tmp=dst.parent/(".reels-"+token+".partial")
+    if tmp.exists():
+        require(tmp.is_file() and not tmp.is_symlink() and digest(tmp)==h,"interrupted copy, inspect "+str(tmp))
     else:
-        lib=shared/'lib' if (shared/'lib').is_dir() else None
-    base={'root':str(root),'manifest':str(manifest),'shared':str(shared),'gate':str((a.gate_root or shared/'render-queue').resolve()),
-          'lib':str(lib) if lib else None,'scripts':str(TOOLS),'language':a.lang,'cta':a.cta or CTA.get(a.lang),
-          'model':'gpt-6.3-astra','thinking':'high','brief':a.brief or ''}
-    lane={}
-    if a.lanes:
-        lane=data(a.lanes)
-        if not isinstance(lane,dict):raise ValueError('Supply an object keyed by source-relative path')
-    desc=[];skipped=Counter()
-    for p in src:
-        rel=p.relative_to(root).as_posix()
-        title=slug(p.stem)
-        if names[title.casefold()]>1:title=title+'_'+hashname(rel)
-        out=root/(title+'_Reels'+('_'+a.lang.upper() if a.lang!='auto' else '')+'.mp4')
-        if p in held:
-            skipped['reserved']+=1
-            continue
-        if title.casefold() in existing or out.exists():
-            skipped['existing']+=1
-            continue
-        if not p.stat().st_size:
-            skipped['empty']+=1
-            continue
-        ident=f'{len(desc)+1:03d}_'+hashname(rel)
-        job=session/ident/'job.json'
-        desc.append(dict(base,id=ident,job=str(job),source=str(p),output=str(out),signature=signature(p),lane=lane.get(rel,'')))
-        if not a.all and len(desc)>=a.limit:break
-    if len({d['output'].casefold() for d in desc})!=len(desc):raise ValueError('Output name collision. Resolve ambiguous filenames before dispatch.')
-    plan0={'batch':session.name,'root':str(root),'parallel':min(a.parallel,len(desc)),
-           'jobs':[dict({k:j[k] for k in ('id','job','source','output')},state='pending') for j in desc]}
-    stats={'dry_run':not bool(a.commit),'skipped_while_selecting':dict(skipped),'free_GiB':round(shutil.disk_usage(root).free/2**30,2),
-           'lib':base['lib'],'ffmpeg':shutil.which('ffmpeg'),'ffprobe':shutil.which('ffprobe')}
-    if a.commit and desc:
-        session.mkdir()
-        for j in desc:
-            spec=Path(j['job'])
-            spec.parent.mkdir()
-            (spec.parent/'tmp').mkdir()
-            save(spec,j)
-        save(manifest,plan0)
-    return dict(stats,**details(manifest,plan0))
-
-def dispatch(a):
-    path=a.manifest.resolve(strict=True)
-    root=path.parents[1]
-    lock=root/'plan.lock'
-    with guard(lock):
-        m=data(path)
-        if a.action=='status':return details(path,m)
-        free=slots(m); take=[]
-        for row in m['jobs']:
-            if not free:break
-            if row['state']!='pending':continue
-            j=data(row['job'])
-            if Path(j['output']).exists() or signature(Path(j['source']))!=j['signature']:
-                raise ValueError('Source changed or output appeared after planning. Review '+row['job'])
-            row['state']='launching'
-            free-=1
-            take.append({'id':j['id'],'source':j['source'],'job':j['job'],'model':j['model'],'thinking':j['thinking'],
-                         'prompt':worker_prompt(j)})
-        save(path,m)
-        return {'launch':take,'remaining_pending':sum(r['state']=='pending' for r in m['jobs'])}
-
-def worker_prompt(j):
-    return (f"用户要求的独立剪辑会话。仅处理分配的这一条原片，工作目录为 {Path(j['job']).parent}。"
-            f"请按 {TOOLS.parent/'SKILL.md'} 的单片流程，先读 {j['job']}。"
-            "不再选片、不开子会话、不修改其他项目。不使用 computer use、外部转写或任何本地识别模型。"
-            "用自身模型看听原片，逐句校对并按内容独立设计，保留原声，9:16，露脸至少30%，私信提示首尾常驻。"
-            "共享依赖，所有重任务通过该 Skill 的 gate.py 排队。依据 job.json 的具体要求剪片、验收、发布到指定本地路径。"
-            "不用对外上传，用户仅需该成片链接和重要的还原说明。")
-
-
-def hashfile(p):
-    with Path(p).open('rb') as f:
-        h=hashlib.sha256()
-        for chunk in iter(lambda:f.read(512*1024),b''):h.update(chunk)
-        return h.hexdigest()
-
-def publish(a,j):
-    directory=Path(j['job']).parent
-    cut=data(directory/'cut.json')
-    qa=data(directory/'qa/qa.json')
-    if qa.get('cut_sha256')!=hashfile(directory/'cut.json'):raise ValueError('The cut report changed. Recheck the staged export.')
-    src=Path(j['source']).resolve()
-    target=Path(j['output'])
-    staged=(directory/cut['output']).resolve()
-    if not staged.is_relative_to(directory) or staged.suffix.lower()!='.mp4' or staged!=Path(qa['file']).resolve():
-        raise ValueError('Check your staged MP4 inside this job and its QA result')
-    if (directory/cut['source']).resolve()!=src or signature(src)!=j['signature']:
-        raise ValueError('Wrong or modified original')
-    if qa['review'] and not a.review_note:raise ValueError('Resolve QA flags or record the specific manual check with --review-note')
-    if (qa['v']['width'],qa['v']['height'])!=(1080,1920) or qa['picture']['planned_speaker_pct']<30:
-        raise ValueError('Verify resolution and face duration')
-    for k in ['topic_zh','style_zh','keep_src_frames','face_intervals','cta','cta_box','transcript']:
-        if not cut.get(k):raise ValueError('Missing '+k)
-    if j['cta'] and j['cta']!=cut['cta']:raise ValueError('CTA differs from the approved copy')
-    if not (directory/cut['transcript']).is_file():raise FileNotFoundError(cut['transcript'])
-    if target.exists():
-        if staged.exists() or hashfile(target)!=qa['sha256']:raise FileExistsError(str(target))
-    else:
-        if hashfile(staged)!=qa['sha256']:raise ValueError('Rerun verification after rendering')
-        # Windows rename and POSIX hardlink creation both fail on an existing destination.
-        if os.name=='nt':os.rename(staged,target)
+        with v.open("rb") as src,tmp.open("xb") as dest:
+            shutil.copyfileobj(src,dest,1024*1024)
+        require(digest(tmp)==h,"copy verification failed")
+    with ledger(file) as db:
+        j=active(db,token)
+        require(j["state"] in ("running","reserved"),"already published")
+        check_source(j)
+        if dst.exists() and dst.is_file() and digest(dst)==h:
+            tmp.unlink()
         else:
-            os.link(staged,target)
-            staged.unlink()
-    result=dict(cut,source=str(src),output=str(target),duration=qa['duration'],sha256=qa['sha256'],
-                reviewed=a.review_note or '',verification=str(directory/'qa/qa.json'))
-    save(directory/'done.json',result)
-    return {'output':str(target),'duration':qa['duration'],'sha256':qa['sha256']}
+            if dst.exists():
+                dst=name_for(dst,{x['output'].casefold() for x in rows(db)})
+            # Windows rename refuses replacement. Keep the temporary file on the target volume.
+            if os.name=="nt": os.rename(tmp,dst)
+            else: os.link(tmp,dst); tmp.unlink()
+        db.execute("UPDATE jobs SET state='published',output=?,result=?,saved=?,visible=? WHERE token=?",
+                   (str(dst),h,fingerprint(dst),ratio,token))
+        return summary(active(db,token))
 
-def change(a):
-    spec=a.job.resolve(strict=True)
-    j=data(spec)
-    path=Path(j['manifest'])
-    with guard(path.parents[1]/'plan.lock'):
-        m=data(path)
-        row=next(r for r in m['jobs'] if r['id']==j['id'] and Path(r['job']).resolve()==spec)
-        if any(row[k]!=j[k] for k in ('source','output')):raise ValueError('Manifest and job paths disagree')
-        state=row['state'];ret={}
-        if a.action=='start':
-            if state=='running' and row.get('thread')==a.thread:return row
-            if state not in ['launching','delivered']:raise ValueError(state)
-            if state!='delivered':row['state']='running'
-            row['thread']=a.thread
-        elif a.action=='publish':
-            if state not in ['launching','running','delivered']:raise ValueError(state)
-            ret=publish(a,j)
-            row['state']='delivered'
-        elif a.action=='close':
-            if state not in ['delivered','done']:raise ValueError(state)
-            final=data(spec.parent/'done.json')
-            if hashfile(row['output'])!=final['sha256']:raise ValueError('Output changed after verification')
-            row['state']='done'
-        elif a.action in ['retry','release']:
-            if state in ['done','released','delivered'] or Path(j['output']).exists():raise ValueError('Already completed or released')
-            row['state']='pending' if a.action=='retry' else 'released'
-            row.pop('thread',None)
-        save(path,m)
-        return dict(ret,id=j['id'],state=row['state'],slots=slots(m))
+def command(a):
+    if a.cmd=='scan': return scan(a)
+    file=Path(a.db).resolve()
+    if a.cmd=='publish': return publish(file,a.token)
+    with ledger(file) as db:
+        if a.cmd=='status': return status(db,a.all)
+        if a.cmd=='claim': return claim(db,file,a.limit)
+        if a.cmd=='adopt':
+            src=Path(a.source).resolve(strict=True); v=Path(a.video).resolve(strict=True)
+            require(v!=src and v.is_file() and v.stat().st_size>0,"invalid prior deliverable")
+            j=next((x for x in rows(db) if x['present'] and Path(x['source'])==src),None)
+            require(j and j['state'] not in ACTIVE,"not found or active")
+            require(j['state']!='done' or Path(j['output'])==v,"already completed with a different file")
+            require(not any(Path(x['source'])==v or (x['id']!=j['id'] and Path(x['output'])==v) for x in rows(db)),"source or output already in use")
+            check_source(j)
+            db.execute("UPDATE jobs SET state='done',output=?,result=?,saved=?,error=NULL WHERE id=?",(str(v),digest(v),fingerprint(v),j['id']))
+            return status(db)
+        j=active(db,a.token)
+        if a.cmd=='release':
+            require(j['state']=='reserved' and not j['owner'],'can only release an undispatched reservation')
+            db.execute("UPDATE jobs SET state='pending',attempts=attempts-1,token=NULL WHERE token=?",(a.token,))
+            return status(db)
+        if a.cmd=='bind':
+            require(not j['owner'] or j['owner']==a.owner,"already bound")
+            require(not any(x['owner']==a.owner and x['id']!=j['id'] and x['state'] in ACTIVE for x in rows(db)),"owner busy")
+            db.execute("UPDATE jobs SET owner=?,state=CASE WHEN state='reserved' THEN 'running' ELSE state END WHERE token=?",(a.owner,a.token))
+            return summary(active(db,a.token))
+        reason=a.error
+        if j['state']=='published':
+            v=Path(j['output'])
+            if v.is_file() and (fingerprint(v)==j['saved'] or digest(v)==j['result']):
+                state='done';reason=None
+            else:
+                require(reason,"published output changed, verify then finish with --error")
+                state='pending' if j['attempts']<2 else 'failed'
+        else:
+            require(reason,"no published result; confirm owner stopped and provide --error")
+            state='pending' if j['attempts']<2 else 'failed'
+        db.execute("UPDATE jobs SET state=?,error=?,owner=NULL,token=NULL WHERE token=?",(state,reason,a.token))
+        return claim(db,file,a.fill) if a.fill else status(db)
 
 def main():
-    ap=argparse.ArgumentParser(description=__doc__)
-    sub=ap.add_subparsers(dest='action',required=True)
-    p=sub.add_parser('plan',help='Read-only unless --commit ID is set')
-    p.add_argument('root',type=Path)
-    p.add_argument('--commit',metavar='ID',help='Stable identifier. Repeating it resumes the existing manifest.')
-    n=p.add_mutually_exclusive_group()
-    n.add_argument('--limit',type=int,default=6,help='Total number of new items, default 6')
-    n.add_argument('--all',action='store_true',help='Select all eligible sources only when explicitly requested')
-    p.add_argument('--parallel',type=int,default=6)
-    p.add_argument('--lang',default='auto',help='he, ar, auto or a locale code selected for the batch')
-    p.add_argument('--cta',help='Exact call to action, defaults for he and ar')
-    p.add_argument('--file',action='append',help='Repeat for named inputs relative to root')
-    p.add_argument('--brief',help='Instructions and reference paths approved by the user')
-    p.add_argument('--lanes',type=Path,help='Optional JSON creative directions by source relative path')
-    p.add_argument('--lib',type=Path,help='Read-only shared Python modules')
-    p.add_argument('--gate-root',type=Path,help='One gate shared by several folders on the same PC')
-    for act in ('take','status'):
-        sub.add_parser(act).add_argument('manifest',type=Path)
-    for act in ('start','publish','close','retry','release'):
-        s=sub.add_parser(act)
-        s.add_argument('job',type=Path)
-        if act=='start':s.add_argument('thread',help='Actual thread id or local for single-session work')
-        if act=='publish':s.add_argument('--review-note')
-    a=ap.parse_args()
-    if a.action=='plan':r=reserve(a)
-    elif a.action in ['take','status']:r=dispatch(a)
-    else:r=change(a)
-    show(r)
-
-if __name__=='__main__':
-    sys.dont_write_bytecode=True
-    main()
+    p=argparse.ArgumentParser(description=__doc__); s=p.add_subparsers(dest="cmd",required=True)
+    q=s.add_parser("scan"); q.add_argument("folder");q.add_argument("--out");q.add_argument("--exclude",action="append",default=[]);q.add_argument("--clear-excludes",action="store_true");q.add_argument("--retry-failed",action='store_true')
+    for name in ("status","claim","bind","publish","finish","adopt","release"):
+        q=s.add_parser(name);q.add_argument("db")
+        if name in ("bind","publish","finish","release"):q.add_argument("token")
+        if name=="status":q.add_argument("--all",action="store_true")
+        if name=="claim":q.add_argument("--limit",type=int,default=LIMIT)
+        if name=="bind":q.add_argument("owner")
+        if name=="finish":q.add_argument("--error");q.add_argument("--fill",type=int,default=0)
+        if name=="adopt":q.add_argument("source");q.add_argument("video")
+    sys.stdout.reconfigure(encoding="utf-8")
+    try:print(json.dumps(command(p.parse_args()),ensure_ascii=False))
+    except (ValueError, OSError, KeyError, TypeError, sqlite3.Error) as e:
+        sys.exit(f"batch: {e}")
+if __name__=="__main__": main()
